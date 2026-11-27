@@ -44,11 +44,52 @@ let lastConnectionError: string | null = null // Debug: último erro
 // Histórico de conversas in-memory
 const conversations = new Map<string, { role: string; content: string }[]>()
 
-// Timers de inatividade por sessão (30 minutos sem resposta → follow-up)
+// Mapa em memória LID -> Telefone Real (alimentado pelos eventos de contatos do Baileys)
+const lidToPhoneMap = new Map<string, string>()
+
+// IDs de mensagens enviadas pelo próprio bot (para distinguir resposta do bot vs resposta humana no celular)
+const botSentMessageIds = new Set<string>()
+function trackBotSentId(id?: string | null) {
+  if (!id) return
+  botSentMessageIds.add(id)
+  if (botSentMessageIds.size > 500) {
+    const first = botSentMessageIds.values().next().value
+    if (first) botSentMessageIds.delete(first)
+  }
+}
+
+function normalizeRealPhone(raw?: string | null): string | null {
+  if (!raw) return null
+  const base = String(raw).split('@')[0].split(':')[0]
+  const digits = base.replace(/\D/g, '')
+  if (digits.length === 10 || digits.length === 11) {
+    const ddd = parseInt(digits.slice(0, 2), 10)
+    if (ddd >= 11 && ddd <= 99) return `55${digits}`
+    return null
+  }
+  if ((digits.length === 12 || digits.length === 13) && digits.startsWith('55')) {
+    const ddd = parseInt(digits.slice(2, 4), 10)
+    if (ddd >= 11 && ddd <= 99) return digits
+    return null
+  }
+  return null
+}
+
+function registerContactMapping(contact: { id?: string | null; lid?: string | null; phoneNumber?: string | null }) {
+  const realPhone =
+    normalizeRealPhone(contact.phoneNumber) ||
+    (contact.id && !contact.id.endsWith('@lid') ? normalizeRealPhone(contact.id) : null)
+  const lidKey = contact.lid?.split('@')[0]?.split(':')[0]
+    || (contact.id?.endsWith('@lid') ? contact.id.split('@')[0].split(':')[0] : null)
+
+  if (lidKey && realPhone) {
+    lidToPhoneMap.set(lidKey, realPhone)
+  }
+}
+
+// Timers de inatividade por sessão (mantidos apenas para limpeza; follow-up oficial roda via pg_cron BRT no servidor)
 const inactivityTimers = new Map<string, ReturnType<typeof setTimeout>>()
 const inactivityTimers24h = new Map<string, ReturnType<typeof setTimeout>>()
-const INACTIVITY_TIMEOUT = 30 * 60 * 1000 // 30 minutos
-const INACTIVITY_TIMEOUT_24H = 24 * 60 * 60 * 1000 // 24 horas
 
 // ========== SUPABASE ==========
 function getSupabase() {
@@ -231,91 +272,16 @@ function delay(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms))
 }
 
-// ========== INATIVIDADE ==========
-function resetInactivityTimer(socket: WASocket, senderJid: string) {
-  const key = senderJid
-  
-  // Limpar timers anteriores
-  if (inactivityTimers.has(key)) {
-    clearTimeout(inactivityTimers.get(key)!)
-    inactivityTimers.delete(key)
+// ========== INATIVIDADE (GERENCIADA PELO CRON OFICIAL BRT DO SERVIDOR) ==========
+function clearLocalInactivityTimers(senderJid: string) {
+  if (inactivityTimers.has(senderJid)) {
+    clearTimeout(inactivityTimers.get(senderJid)!)
+    inactivityTimers.delete(senderJid)
   }
-  if (inactivityTimers24h.has(key)) {
-    clearTimeout(inactivityTimers24h.get(key)!)
-    inactivityTimers24h.delete(key)
+  if (inactivityTimers24h.has(senderJid)) {
+    clearTimeout(inactivityTimers24h.get(senderJid)!)
+    inactivityTimers24h.delete(senderJid)
   }
-
-  // Setar novo timer de 30 minutos
-  const timer = setTimeout(async () => {
-    try {
-      const inactivityMsg = `Ei, ainda estou por aqui! 😊
-
-Se quiser continuar de onde paramos, é só me chamar.
-
-O *teste grátis de 7 dias* está te esperando:
-
-👉 *https://clinigo.app/trial*
-
-Até breve! 💙 — _Clin, Assistente CliniGo_`
-      await socket.sendMessage(senderJid, { text: inactivityMsg })
-      console.log(`[Clin] ⏰ Follow-up de inatividade (30min) enviado para ${senderJid.split('@')[0]}`)
-      
-      // Agendar o segundo follow-up para dali a 24 horas
-      schedule24hFollowUp(socket, senderJid)
-    } catch (err) {
-      console.error(`[Clin] Erro ao enviar inatividade (30m):`, err)
-    }
-    inactivityTimers.delete(key)
-  }, INACTIVITY_TIMEOUT)
-  inactivityTimers.set(key, timer)
-}
-
-function schedule24hFollowUp(socket: WASocket, senderJid: string) {
-  const key = senderJid
-  if (inactivityTimers24h.has(key)) {
-    clearTimeout(inactivityTimers24h.get(key)!)
-  }
-  
-  const timer24h = setTimeout(async () => {
-    try {
-      // Atualizar o step da conversa no Supabase/Memory para 'recuperacao_24h' para receber resposta direcionada
-      const supabase = getSupabase()
-      if (supabase) {
-        const { data: session } = await supabase
-          .from('chatbot_sessions')
-          .select('conversation_state')
-          .eq('session_id', `wa-${senderJid.split('@')[0]}`)
-          .single()
-        
-        if (session?.conversation_state) {
-          const state = session.conversation_state as any
-          state.step = 'recuperacao_24h'
-          await supabase
-            .from('chatbot_sessions')
-            .update({ conversation_state: state })
-            .eq('session_id', `wa-${senderJid.split('@')[0]}`)
-        }
-      }
-
-      const msg24h = `Oi! Tudo bem? 😊
-
-Vi que você ficou com dúvida sobre o CliniGo.
-
-Se quiser, posso te conectar agora com um especialista — é rápido e sem compromisso.
-
-✅ *1* — Quero falar com especialista
-🚀 *2* — Prefiro testar grátis direto
-🔙 *0* — Ver o menu novamente`
-      
-      await socket.sendMessage(senderJid, { text: msg24h })
-      console.log(`[Clin] ⏰ Follow-up de inatividade (24h) enviado para ${senderJid.split('@')[0]}`)
-    } catch (err) {
-      console.error(`[Clin] Erro no follow-up de 24h:`, err)
-    }
-    inactivityTimers24h.delete(key)
-  }, INACTIVITY_TIMEOUT_24H)
-  
-  inactivityTimers24h.set(key, timer24h)
 }
 
 /**
@@ -344,21 +310,26 @@ function extractMessageText(msg: any): string {
 }
 
 // ========== HANDLER DE MENSAGENS ==========
-async function handleIncomingMessage(socket: WASocket, senderJid: string, text: string) {
-  const senderPhone = senderJid.split('@')[0]
+async function handleIncomingMessage(
+  socket: WASocket,
+  senderJid: string,
+  text: string,
+  resolvedPhone: string | null,
+  pushName: string | null
+) {
+  const senderKey = resolvedPhone || senderJid.split('@')[0]
 
-  if (!conversations.has(senderPhone)) {
-    conversations.set(senderPhone, [])
+  if (!conversations.has(senderKey)) {
+    conversations.set(senderKey, [])
   }
-  const history = conversations.get(senderPhone)!
+  const history = conversations.get(senderKey)!
   history.push({ role: 'user', content: text })
 
   if (history.length > 20) {
     history.splice(0, history.length - 20)
   }
 
-  // Resetar timer de inatividade
-  resetInactivityTimer(socket, senderJid)
+  clearLocalInactivityTimers(senderJid)
 
   try {
     await socket.presenceSubscribe(senderJid)
@@ -371,7 +342,9 @@ async function handleIncomingMessage(socket: WASocket, senderJid: string, text: 
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         message: text,
-        sessionId: `wa-${senderPhone}`,
+        sessionId: `wa-${senderKey}`,
+        senderPhone: resolvedPhone || undefined,
+        senderName: pushName || undefined,
         sourcePage: 'whatsapp',
         source: 'whatsapp',
       }),
@@ -381,26 +354,18 @@ async function handleIncomingMessage(socket: WASocket, senderJid: string, text: 
 
     const data: any = await response.json()
 
-    // Se sessão já foi transferida para humano → silenciar o bot completamente
-    if (data.transfer === true && (!data.messages || data.messages.length === 0)) {
-      console.log(`[Clin] 🔇 Sessão transferida para humano — bot silenciado para ${senderPhone}`)
+    // Se sessão já foi transferida ou pausada para humano -> silenciar o bot completamente
+    if (data.paused === true || (data.transfer === true && (!data.messages || data.messages.length === 0))) {
+      console.log(`[Clin] Sessão pausada/transferida para humano — bot silenciado para ${senderKey}`)
       try { await socket.sendPresenceUpdate('paused', senderJid) } catch { /* */ }
-      // Limpar timers de inatividade pois humano assumiu
-      if (inactivityTimers.has(senderJid)) {
-        clearTimeout(inactivityTimers.get(senderJid)!)
-        inactivityTimers.delete(senderJid)
-      }
-      if (inactivityTimers24h.has(senderJid)) {
-        clearTimeout(inactivityTimers24h.get(senderJid)!)
-        inactivityTimers24h.delete(senderJid)
-      }
+      clearLocalInactivityTimers(senderJid)
       return
     }
 
     // Parsear array de mensagens (novo formato)
     const messages: string[] = data.messages || (data.reply ? [data.reply] : [])
     if (messages.length === 0) {
-      messages.push('Desculpe, estou com dificuldade técnica. Tente novamente em instantes! 😊')
+      messages.push('Desculpe, estou com uma instabilidade temporária. Tente novamente em instantes.')
     }
 
     // Salvar no histórico
@@ -416,17 +381,18 @@ async function handleIncomingMessage(socket: WASocket, senderJid: string, text: 
       }
 
       try {
-        await socket.sendMessage(senderJid, { text: messages[i] })
+        const sent = await socket.sendMessage(senderJid, { text: messages[i] })
+        trackBotSentId(sent?.key?.id)
       } catch (sendErr: any) {
-        console.error(`[Clin] ⚠️ Falha ao enviar para JID ${senderJid}:`, sendErr?.message || sendErr)
-        // Fallback: se JID era @lid e falhou, tentar no formato padrão @s.whatsapp.net
-        if (senderJid.endsWith('@lid')) {
-          const fallbackJid = `${senderPhone}@s.whatsapp.net`
-          console.log(`[Clin] 🔄 Tentando fallback para JID: ${fallbackJid}`)
+        console.error(`[Clin] Falha ao enviar para JID ${senderJid}:`, sendErr?.message || sendErr)
+        if (senderJid.endsWith('@lid') && resolvedPhone) {
+          const fallbackJid = `${resolvedPhone}@s.whatsapp.net`
+          console.log(`[Clin] Tentando fallback para JID real: ${fallbackJid}`)
           try {
-            await socket.sendMessage(fallbackJid, { text: messages[i] })
+            const sentFallback = await socket.sendMessage(fallbackJid, { text: messages[i] })
+            trackBotSentId(sentFallback?.key?.id)
           } catch (err2) {
-            console.error(`[Clin] ❌ Falha também no fallback ${fallbackJid}:`, err2)
+            console.error(`[Clin] Falha também no fallback ${fallbackJid}:`, err2)
           }
         }
       }
@@ -434,7 +400,7 @@ async function handleIncomingMessage(socket: WASocket, senderJid: string, text: 
 
     try { await socket.sendPresenceUpdate('paused', senderJid) } catch { /* */ }
 
-    console.log(`[Clin] ✅ Respondido para ${senderPhone} (${messages.length} msg${messages.length > 1 ? 's' : ''})`)
+    console.log(`[Clin] Respondido para ${senderKey} (${messages.length} msg${messages.length > 1 ? 's' : ''})`)
 
     // Se API indicou follow-up (trial), enviar após 30s
     if (data.sendFollowUp && data.followUpMessages) {
@@ -442,96 +408,81 @@ async function handleIncomingMessage(socket: WASocket, senderJid: string, text: 
         try {
           for (let i = 0; i < data.followUpMessages.length; i++) {
             if (i > 0) await delay(1500)
-            await socket.sendMessage(senderJid, { text: data.followUpMessages[i] })
+            const sentFollow = await socket.sendMessage(senderJid, { text: data.followUpMessages[i] })
+            trackBotSentId(sentFollow?.key?.id)
           }
-          console.log(`[Clin] ✅ Follow-up enviado para ${senderPhone}`)
+          console.log(`[Clin] Follow-up enviado para ${senderKey}`)
         } catch (err) {
           console.error(`[Clin] Erro ao enviar follow-up:`, err)
         }
       }, 30000)
     }
 
-    // Se transferiu, limpar timers de inatividade e notificar o Especialista no (21) 96553-2247
+    // Se transferiu, notificar o Especialista no número oficial (21) 96696-0684
     if (data.transfer) {
-      if (inactivityTimers.has(senderJid)) {
-        clearTimeout(inactivityTimers.get(senderJid)!)
-        inactivityTimers.delete(senderJid)
-      }
-      if (inactivityTimers24h.has(senderJid)) {
-        clearTimeout(inactivityTimers24h.get(senderJid)!)
-        inactivityTimers24h.delete(senderJid)
-      }
+      clearLocalInactivityTimers(senderJid)
 
-      // 📲 Notificar o Especialista no WhatsApp (21 96553-2247)
       try {
         const lead = data.leadToSave || {}
+        const leadPhone = normalizeRealPhone(lead.telefone)
+        const finalPhone = leadPhone || resolvedPhone || ''
 
-        // 1. Tentar pegar telefone do leadToSave (coletado pelo engine)
-        let leadPhone = (lead.telefone || '').replace(/\D/g, '')
-        if (leadPhone && !leadPhone.startsWith('55') && (leadPhone.length === 10 || leadPhone.length === 11)) {
-          leadPhone = `55${leadPhone}`
-        }
+        console.log(`[Clin] Telefone debug — lead.telefone: "${lead.telefone}", resolvedPhone: "${resolvedPhone}", finalPhone: "${finalPhone}"`)
 
-        // 2. Tentar senderPhone SOMENTE se tiver entre 10-13 dígitos (telefone real, não LID)
-        let senderClean = senderPhone.replace(/\D/g, '')
-        if (senderClean && !senderClean.startsWith('55') && (senderClean.length === 10 || senderClean.length === 11)) {
-          senderClean = `55${senderClean}`
-        }
-        // Se senderClean tem mais de 13 dígitos, é um LID → descartar
-        const senderIsValid = senderClean.length >= 12 && senderClean.length <= 13
-
-        // 3. Escolher o melhor telefone disponível
-        const leadPhoneIsValid = leadPhone.length >= 12 && leadPhone.length <= 13
-        const finalPhone = leadPhoneIsValid ? leadPhone : (senderIsValid ? senderClean : '')
-
-        console.log(`[Clin] 📞 Telefone debug — lead.telefone: "${lead.telefone}", senderPhone: "${senderPhone}", leadPhone: "${leadPhone}", senderClean: "${senderClean}", finalPhone: "${finalPhone}"`)
-
-        const specialistPhone = process.env.SPECIALIST_PHONE || '5521965532247'
+        // Número oficial do Especialista: (21) 96696-0684 (substitui o antigo 21 96553-2247)
+        const rawSpecialist = (process.env.SPECIALIST_PHONE || '5521966960684').replace(/\D/g, '')
+        const specialistPhone = rawSpecialist === '5521965532247' || rawSpecialist === '21965532247'
+          ? '5521966960684'
+          : (rawSpecialist.startsWith('55') ? rawSpecialist : `55${rawSpecialist}`)
         const specialistJid = `${specialistPhone}@s.whatsapp.net`
 
         let specialistText = ''
+        const leadNameDisplay = lead.nome || pushName || 'Não informado'
 
         if (finalPhone) {
           const prefilledMsg = encodeURIComponent(
-            `Olá ${lead.nome || ''}! Sou o especialista do CliniGo. Vi que você cadastrou a clínica ${lead.clinica || ''}. Como posso te ajudar?`
+            `Olá ${lead.nome || pushName || ''}! Sou o Robson, do CliniGo. Recebi seu contato pelo nosso atendimento e estou por aqui para te ajudar.`
           )
           const waLink = `https://wa.me/${finalPhone}?text=${prefilledMsg}`
 
-          specialistText = `🚨 *NOVO LEAD QUALIFICADO NO BOT!* 🚨\n\n` +
-            `👤 *Nome:* ${lead.nome || 'Não informado'}\n` +
-            `🏥 *Clínica:* ${lead.clinica || 'Não informada'}\n` +
-            `👥 *Equipe:* ${lead.numProfissionais || '?'} profissional(is)\n` +
-            `💡 *Plano Indicado:* ${lead.planoIndicado || 'A definir'}\n` +
-            `🎯 *Principal Interesse:* ${lead.dorPrincipal || 'Não informado'}\n` +
-            `📱 *Telefone do Lead:* +${finalPhone}\n\n` +
-            `━━━━━━━━━━━━━━━━━━\n` +
-            `👇 *CLIQUE PARA CONVERSAR COM O LEAD:*\n` +
+          specialistText = `*NOVO LEAD QUALIFICADO NO BOT CLIN*\n\n` +
+            `*Nome:* ${leadNameDisplay}\n` +
+            `*Clínica:* ${lead.clinica || 'Não informada'}\n` +
+            `*Equipe:* ${lead.numProfissionais || 'A confirmar'} profissional(is)\n` +
+            `*Plano Indicado:* ${lead.planoIndicado || 'A definir'}\n` +
+            `*Principal Interesse:* ${lead.dorPrincipal || 'Não informado'}\n` +
+            `*Telefone do Lead:* +${finalPhone}\n\n` +
+            `------------------\n` +
+            `*CLIQUE PARA CONVERSAR COM O LEAD:*\n` +
             `${waLink}`
         } else {
-          specialistText = `🚨 *NOVO LEAD QUALIFICADO NO BOT!* 🚨\n\n` +
-            `👤 *Nome:* ${lead.nome || 'Não informado'}\n` +
-            `🏥 *Clínica:* ${lead.clinica || 'Não informada'}\n` +
-            `👥 *Equipe:* ${lead.numProfissionais || '?'} profissional(is)\n` +
-            `💡 *Plano Indicado:* ${lead.planoIndicado || 'A definir'}\n` +
-            `🎯 *Principal Interesse:* ${lead.dorPrincipal || 'Não informado'}\n` +
-            `📱 *Telefone:* Não identificado (ID Privacidade)\n\n` +
-            `━━━━━━━━━━━━━━━━━━\n` +
-            `⚠️ O lead usou WhatsApp Web com privacidade. Procure a conversa diretamente no WhatsApp do bot (21) 97512-9005.`
+          specialistText = `*NOVO LEAD QUALIFICADO NO BOT CLIN*\n\n` +
+            `*Nome:* ${leadNameDisplay}\n` +
+            `*Clínica:* ${lead.clinica || 'Não informada'}\n` +
+            `*Equipe:* ${lead.numProfissionais || 'A confirmar'} profissional(is)\n` +
+            `*Plano Indicado:* ${lead.planoIndicado || 'A definir'}\n` +
+            `*Principal Interesse:* ${lead.dorPrincipal || 'Não informado'}\n` +
+            `*Telefone:* Ocultado por privacidade do WhatsApp (LID)\n\n` +
+            `------------------\n` +
+            `Abra a conversa diretamente no WhatsApp conectado ou no painel:\n` +
+            `https://clinigo.app/system-master-hub/chatbot`
         }
 
-        await socket.sendMessage(specialistJid, { text: specialistText })
-        console.log(`[Clin] 📲 Notificação enviada para Especialista (${specialistPhone}). Telefone final: ${finalPhone || 'NENHUM'}`)
+        const sentAlert = await socket.sendMessage(specialistJid, { text: specialistText })
+        trackBotSentId(sentAlert?.key?.id)
+        console.log(`[Clin] Notificação enviada para Especialista (${specialistPhone}). Telefone final: ${finalPhone || 'NENHUM'}`)
       } catch (specErr: any) {
-        console.error(`[Clin] ⚠️ Erro ao enviar notificação para o Especialista:`, specErr?.message || specErr)
+        console.error(`[Clin] Erro ao enviar notificação para o Especialista:`, specErr?.message || specErr)
       }
     }
 
   } catch (err) {
-    console.error(`[Clin] ❌ Erro ao chamar API:`, err)
+    console.error(`[Clin] Erro ao chamar API:`, err)
     try { await socket.sendPresenceUpdate('paused', senderJid) } catch { /* */ }
-    await socket.sendMessage(senderJid, {
-      text: 'Olá! 😊 Como posso te ajudar hoje?\n\n1 — O que é o CliniGo\n2 — Planos e preços\n3 — Demonstração gratuita\n4 — Funcionalidades\n5 — Falar com especialista'
+    const sentFallback = await socket.sendMessage(senderJid, {
+      text: 'Olá! Como posso te ajudar hoje?\n\n1 — O que é o CliniGo\n2 — Planos e preços\n3 — Teste grátis de 7 dias\n4 — Funcionalidades\n5 — Falar com especialista'
     })
+    trackBotSentId(sentFallback?.key?.id)
   } finally {
     try { await socket.sendPresenceUpdate('paused', senderJid) } catch { /* best effort */ }
   }
@@ -698,38 +649,96 @@ async function startClinSession() {
       uploadAuthToSupabase().catch(() => {})
     })
 
+    // ===== MAPEAMENTO LID -> TELEFONE REAL (CONTATOS DO BAILEYS) =====
+    socket.ev.on('contacts.upsert', (contacts) => {
+      for (const c of contacts) registerContactMapping(c as any)
+    })
+    socket.ev.on('contacts.update', (updates) => {
+      for (const c of updates) registerContactMapping(c as any)
+    })
+    socket.ev.on('messaging-history.set', ({ contacts }) => {
+      for (const c of contacts || []) registerContactMapping(c as any)
+    })
+
     // ===== LISTENER DE MENSAGENS =====
     socket.ev.on('messages.upsert', async (m) => {
       for (const msg of m.messages) {
-        if (msg.key.fromMe) continue
         if (msg.key.remoteJid?.endsWith('@g.us')) continue
         if (msg.key.remoteJid === 'status@broadcast') continue
+
+        // Detectar resposta humana enviada manualmente pelo celular/WhatsApp Web -> pausar bot automaticamente por 12h nessa conversa!
+        if (msg.key.fromMe) {
+          const msgId = msg.key.id
+          if (msgId && botSentMessageIds.has(msgId)) continue
+          const remoteJid = msg.key.remoteJid || ''
+          const remoteDigits = remoteJid.split('@')[0].split(':')[0]
+          const ownDigits = (clinPhoneNumber || '').replace(/\D/g, '')
+          if (!remoteJid || (ownDigits && remoteDigits === ownDigits)) continue
+
+          const mappedPhone = lidToPhoneMap.get(remoteDigits) || normalizeRealPhone(remoteJid)
+          const sessionIdsToPause = Array.from(
+            new Set([`wa-${remoteDigits}`, ...(mappedPhone ? [`wa-${mappedPhone}`] : [])])
+          )
+          const supabase = getSupabase()
+          if (supabase && sessionIdsToPause.length > 0) {
+            const pauseUntil = new Date(Date.now() + 12 * 60 * 60 * 1000).toISOString()
+            for (const sid of sessionIdsToPause) {
+              supabase
+                .from('chatbot_sessions')
+                .update({ bot_paused_until: pauseUntil, status: 'transferred' })
+                .eq('session_id', sid)
+                .then(() => {})
+            }
+          }
+          clearLocalInactivityTimers(remoteJid)
+          continue
+        }
 
         const text = extractMessageText(msg)
 
         if (!text.trim()) continue
 
         let senderJid = msg.key.remoteJid!
-        const altJid = (msg.key as any).remoteJidAlt 
-          || (msg.key as any).participantAlt 
-          || msg.key.participant 
-          || (msg as any).participant 
-          || (msg as any).userJid 
+        const altJid = (msg.key as any).remoteJidAlt
+          || (msg.key as any).senderPn
+          || (msg.key as any).participantPn
+          || (msg.key as any).participantAlt
+          || msg.key.participant
+          || (msg as any).participant
+          || (msg as any).userJid
           || null
 
-        if (senderJid.endsWith('@lid') || senderJid.split('@')[0].length > 13) {
-          if (altJid && (altJid.endsWith('@s.whatsapp.net') || altJid.split('@')[0].length <= 13)) {
-            console.log(`[Clin] 🔀 JID LID ${senderJid} convertido para JID real: ${altJid}`)
-            senderJid = altJid
-          } else {
-            console.log(`[Clin] ℹ️ JID LID sem altJid direto. Key info:`, JSON.stringify(msg.key))
-          }
+        const rawSenderId = senderJid.split('@')[0].split(':')[0]
+        let resolvedPhone: string | null =
+          normalizeRealPhone(altJid) ||
+          (!senderJid.endsWith('@lid') ? normalizeRealPhone(senderJid) : null) ||
+          lidToPhoneMap.get(rawSenderId) ||
+          null
+
+        // Tentar resolver LID pelo repositório interno do Baileys, se existir
+        if (!resolvedPhone && senderJid.endsWith('@lid')) {
+          try {
+            const lidMap = (socket as any).signalRepository?.lidMapping
+            if (lidMap?.getPNForLID) {
+              const pn = await lidMap.getPNForLID(senderJid)
+              resolvedPhone = normalizeRealPhone(pn)
+              if (resolvedPhone) {
+                lidToPhoneMap.set(rawSenderId, resolvedPhone)
+              }
+            }
+          } catch { /* best effort */ }
         }
 
-        console.log(`[Clin] 📩 Mensagem de ${senderJid.split('@')[0]}: ${text.substring(0, 50)}`)
+        if (resolvedPhone && senderJid.endsWith('@lid')) {
+          console.log(`[Clin] LID ${senderJid} resolvido para telefone real: ${resolvedPhone}`)
+          lidToPhoneMap.set(rawSenderId, resolvedPhone)
+        }
+
+        const pushName = (msg.pushName || '').trim() || null
+        console.log(`[Clin] Mensagem de ${resolvedPhone || rawSenderId} (${pushName || 'sem nome'}): ${text.substring(0, 50)}`)
 
         try {
-          await handleIncomingMessage(socket, senderJid, text)
+          await handleIncomingMessage(socket, senderJid, text, resolvedPhone, pushName)
         } catch (err) {
           console.error(`[Clin] Erro ao processar:`, err)
         }
