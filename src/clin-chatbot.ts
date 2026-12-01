@@ -12,6 +12,7 @@ import makeWASocket, {
   BufferJSON,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   makeCacheableSignalKeyStore,
   useMultiFileAuthState,
   type WASocket,
@@ -488,6 +489,22 @@ async function handleIncomingMessage(
   }
 }
 
+// ========== RESOLVER VERSÃO WA WEB (EVITA 405 CONNECTION FAILURE) ==========
+async function resolveWhatsAppWebVersion(): Promise<[number, number, number]> {
+  try {
+    const waWeb = await fetchLatestWaWebVersion({})
+    if (waWeb?.version && Array.isArray(waWeb.version) && waWeb.version.length === 3) {
+      console.log(`[Clin] 🌐 Versão WA Web ao vivo: ${waWeb.version.join('.')} (isLatest=${waWeb.isLatest})`)
+      return waWeb.version
+    }
+  } catch (err: any) {
+    console.warn(`[Clin] ⚠️ Falha ao buscar versão WA Web ao vivo, usando fallback Baileys:`, err?.message || err)
+  }
+  const { version } = await fetchLatestBaileysVersion()
+  console.log(`[Clin] 📡 Versão fallback Baileys: ${version.join('.')}`)
+  return version
+}
+
 // ========== INICIAR SESSÃO BAILEYS (SESSÃO ETERNA) ==========
 async function startClinSession() {
   if (isStarting) return
@@ -509,7 +526,7 @@ async function startClinSession() {
     if (state.creds.me && state.creds.me.id) {
       state.creds.registered = true
     }
-    const { version } = await fetchLatestBaileysVersion()
+    const version = await resolveWhatsAppWebVersion()
     console.log(`[Clin] 📡 Baileys v${version.join('.')} — iniciando sessão...`)
 
     const socket = makeWASocket({
@@ -768,6 +785,7 @@ export function setupClinRoutes(app: Express) {
       connected: clinStatus === 'connected',
       conversations_active: conversations.size,
       reconnect_attempts: reconnectAttempt,
+      last_connection_error: lastConnectionError,
       uptime: process.uptime(),
     })
   })
@@ -811,7 +829,7 @@ export function setupClinRoutes(app: Express) {
       }
     }
 
-    res.json({ status: clinStatus, qr: null })
+    res.json({ status: clinStatus, qr: null, last_connection_error: lastConnectionError })
   })
 
   // Debug endpoint
@@ -831,25 +849,42 @@ export function setupClinRoutes(app: Express) {
     })
   })
 
-  app.post('/clin/connect', async (_req, res) => {
+  app.post('/clin/connect', async (req, res) => {
     manualDisconnect = false
     if (clinStatus === 'connected') {
       return res.json({ status: 'connected', phone_number: clinPhoneNumber })
     }
 
-    // Limpar sessão anterior para forçar novo QR limpo
+    const preserveAuth =
+      req.query?.preserveAuth === 'true' ||
+      req.body?.preserveAuth === true
+
     isStarting = false
     if (clinSocket) {
       try { clinSocket.end(undefined) } catch { /* */ }
       clinSocket = null
     }
-    if (fs.existsSync(AUTH_DIR)) {
-      fs.rmSync(AUTH_DIR, { recursive: true, force: true })
+
+    if (preserveAuth) {
+      if (!fs.existsSync(path.join(AUTH_DIR, 'creds.json'))) {
+        await downloadAuthFromSupabase()
+      }
+    } else {
+      // Limpar sessão anterior para forçar novo QR limpo
+      if (fs.existsSync(AUTH_DIR)) {
+        fs.rmSync(AUTH_DIR, { recursive: true, force: true })
+      }
     }
     reconnectAttempt = 0
 
     startClinSession().catch(console.error)
-    res.json({ status: 'connecting', message: 'Iniciando. Acesse /clin/qr para QR Code.' })
+    res.json({
+      status: 'connecting',
+      preserve_auth: preserveAuth,
+      message: preserveAuth
+        ? 'Reconectando preservando credenciais.'
+        : 'Iniciando. Acesse /clin/qr para QR Code.',
+    })
   })
 
   app.post('/clin/disconnect', async (_req, res) => {
