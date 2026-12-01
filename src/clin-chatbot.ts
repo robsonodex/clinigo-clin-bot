@@ -41,6 +41,35 @@ let manualDisconnect = false
 let isStarting = false
 let keepAliveInterval: ReturnType<typeof setInterval> | null = null
 let lastConnectionError: string | null = null // Debug: último erro
+let sessionGeneration = 0
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+let uploadAuthTimer: ReturnType<typeof setTimeout> | null = null
+
+const MIN_WA_WEB_VERSION: [number, number, number] = [2, 3000, 1056643362]
+const WA_VERSION_CACHE_TTL_MS = 6 * 60 * 60 * 1000
+let cachedWaWebVersion: [number, number, number] | null = null
+let cachedWaWebVersionAt = 0
+let lastResolvedWaVersion: string | null = null
+let lastWaVersionSource: string | null = null
+
+function clearReconnectTimer() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer)
+    reconnectTimer = null
+  }
+}
+
+function hasSavedAuthCreds(): boolean {
+  try {
+    const credsPath = path.join(AUTH_DIR, 'creds.json')
+    if (!fs.existsSync(credsPath)) return false
+    const raw = fs.readFileSync(credsPath, 'utf-8')
+    const parsed = JSON.parse(raw)
+    return Boolean(parsed?.me?.id)
+  } catch {
+    return false
+  }
+}
 
 // Histórico de conversas in-memory
 const conversations = new Map<string, { role: string; content: string }[]>()
@@ -244,6 +273,49 @@ async function uploadAuthToSupabase() {
     console.log(`[Clin] 📤 Credenciais sincronizadas com Supabase Storage`)
   } catch (err: any) {
     console.error(`[Clin] Erro ao subir credenciais para Supabase:`, err.message)
+  }
+}
+
+function scheduleUploadAuthToSupabase() {
+  if (uploadAuthTimer) clearTimeout(uploadAuthTimer)
+  uploadAuthTimer = setTimeout(() => {
+    uploadAuthTimer = null
+    if (!hasSavedAuthCreds()) return
+    uploadAuthToSupabase().catch(() => {})
+  }, 2500)
+}
+
+async function clearAuthFromSupabase() {
+  if (uploadAuthTimer) {
+    clearTimeout(uploadAuthTimer)
+    uploadAuthTimer = null
+  }
+  const supabase = getSupabase()
+  if (!supabase) return
+
+  try {
+    await supabase.storage
+      .from('whatsapp-sessions')
+      .remove([
+        `${CLIN_SESSION_ID}/default_auth_info.json`,
+        'clin-sales-bot/default_auth_info.json',
+      ])
+
+    const { data: files } = await supabase.storage
+      .from('whatsapp-sessions')
+      .list('clin-sales-bot-files')
+
+    if (files && files.length > 0) {
+      const paths = files
+        .filter((f) => f.name && !f.name.startsWith('.'))
+        .map((f) => `clin-sales-bot-files/${f.name}`)
+      if (paths.length > 0) {
+        await supabase.storage.from('whatsapp-sessions').remove(paths)
+      }
+    }
+    console.log('[Clin] 🧹 Credenciais antigas removidas do Supabase Storage')
+  } catch (err: any) {
+    console.error('[Clin] Erro ao limpar credenciais no Supabase Storage:', err?.message || err)
   }
 }
 
@@ -489,34 +561,144 @@ async function handleIncomingMessage(
   }
 }
 
-// ========== RESOLVER VERSÃO WA WEB (EVITA 405 CONNECTION FAILURE) ==========
-async function resolveWhatsAppWebVersion(): Promise<[number, number, number]> {
+// ========== RESOLVER VERSÃO WA WEB (MULTI-FONTE + CACHE — EVITA 405) ==========
+function compareWaVersions(a: [number, number, number], b: [number, number, number]): number {
+  for (let i = 0; i < 3; i++) {
+    if (a[i] !== b[i]) return a[i] - b[i]
+  }
+  return 0
+}
+
+function parseWaVersionString(raw?: string | null): [number, number, number] | null {
+  if (!raw) return null
+  const match = String(raw).match(/^(\d+)\.(\d+)\.(\d+)/)
+  if (!match) return null
+  return [Number(match[1]), Number(match[2]), Number(match[3])]
+}
+
+async function fetchWppConnectWaVersion(): Promise<[number, number, number] | null> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 7000)
   try {
-    const waWeb = await fetchLatestWaWebVersion({})
-    if (waWeb?.version && Array.isArray(waWeb.version) && waWeb.version.length === 3) {
-      console.log(`[Clin] 🌐 Versão WA Web ao vivo: ${waWeb.version.join('.')} (isLatest=${waWeb.isLatest})`)
-      return waWeb.version
+    const res = await fetch(
+      'https://raw.githubusercontent.com/wppconnect-team/wa-version/main/versions.json',
+      {
+        signal: controller.signal,
+        headers: { 'User-Agent': 'clinigo-clin-bot/1.0' },
+      }
+    )
+    clearTimeout(timer)
+    if (!res.ok) return null
+    const data: any = await res.json()
+    const current = parseWaVersionString(data?.currentVersion)
+    if (current && compareWaVersions(current, MIN_WA_WEB_VERSION) >= 0) {
+      return current
+    }
+    if (Array.isArray(data?.versions) && data.versions.length > 0) {
+      const last = parseWaVersionString(data.versions[data.versions.length - 1]?.version)
+      if (last && compareWaVersions(last, MIN_WA_WEB_VERSION) >= 0) {
+        return last
+      }
+    }
+    return null
+  } catch {
+    clearTimeout(timer)
+    return null
+  }
+}
+
+async function resolveWhatsAppWebVersion(forceRefresh = false): Promise<[number, number, number]> {
+  const now = Date.now()
+  if (
+    !forceRefresh &&
+    cachedWaWebVersion &&
+    now - cachedWaWebVersionAt < WA_VERSION_CACHE_TTL_MS &&
+    compareWaVersions(cachedWaWebVersion, MIN_WA_WEB_VERSION) >= 0
+  ) {
+    lastResolvedWaVersion = cachedWaWebVersion.join('.')
+    return cachedWaWebVersion
+  }
+
+  // Fonte 1: wppconnect-team/wa-version via GitHub CDN (estável em datacenters como Railway)
+  const wppVer = await fetchWppConnectWaVersion()
+  if (wppVer) {
+    cachedWaWebVersion = wppVer
+    cachedWaWebVersionAt = now
+    lastResolvedWaVersion = wppVer.join('.')
+    lastWaVersionSource = 'wppconnect-cdn'
+    console.log(`[Clin] 🌐 Versão WA Web (wppconnect-cdn): ${lastResolvedWaVersion}`)
+    return wppVer
+  }
+
+  // Fonte 2: fetchLatestWaWebVersion (somente se isLatest === true e >= piso moderno)
+  try {
+    const waWeb = await fetchLatestWaWebVersion({ timeout: 7000 })
+    if (
+      waWeb?.isLatest === true &&
+      Array.isArray(waWeb.version) &&
+      waWeb.version.length === 3 &&
+      compareWaVersions(waWeb.version as [number, number, number], MIN_WA_WEB_VERSION) >= 0
+    ) {
+      const resolved = waWeb.version as [number, number, number]
+      cachedWaWebVersion = resolved
+      cachedWaWebVersionAt = now
+      lastResolvedWaVersion = resolved.join('.')
+      lastWaVersionSource = 'wa-web-live'
+      console.log(`[Clin] 🌐 Versão WA Web (wa-web-live): ${lastResolvedWaVersion}`)
+      return resolved
     }
   } catch (err: any) {
-    console.warn(`[Clin] ⚠️ Falha ao buscar versão WA Web ao vivo, usando fallback Baileys:`, err?.message || err)
+    console.warn(`[Clin] ⚠️ Falha em fetchLatestWaWebVersion:`, err?.message || err)
   }
-  const { version } = await fetchLatestBaileysVersion()
-  console.log(`[Clin] 📡 Versão fallback Baileys: ${version.join('.')}`)
-  return version
+
+  // Fonte 3: fetchLatestBaileysVersion (somente se isLatest === true e >= piso moderno)
+  try {
+    const baileys = await fetchLatestBaileysVersion({ timeout: 7000 })
+    if (
+      baileys?.isLatest === true &&
+      Array.isArray(baileys.version) &&
+      baileys.version.length === 3 &&
+      compareWaVersions(baileys.version as [number, number, number], MIN_WA_WEB_VERSION) >= 0
+    ) {
+      const resolved = baileys.version as [number, number, number]
+      cachedWaWebVersion = resolved
+      cachedWaWebVersionAt = now
+      lastResolvedWaVersion = resolved.join('.')
+      lastWaVersionSource = 'baileys-latest'
+      console.log(`[Clin] 📡 Versão WA Web (baileys-latest): ${lastResolvedWaVersion}`)
+      return resolved
+    }
+  } catch (err: any) {
+    console.warn(`[Clin] ⚠️ Falha em fetchLatestBaileysVersion:`, err?.message || err)
+  }
+
+  // Fonte 4: piso mínimo garantido (nunca cai para versão obsoleta que gera 405)
+  const fallback = cachedWaWebVersion || MIN_WA_WEB_VERSION
+  lastResolvedWaVersion = fallback.join('.')
+  lastWaVersionSource = cachedWaWebVersion ? 'cache-fallback' : 'min-floor'
+  console.log(`[Clin] 🛡️ Versão WA Web (${lastWaVersionSource}): ${lastResolvedWaVersion}`)
+  return fallback
 }
 
 // ========== INICIAR SESSÃO BAILEYS (SESSÃO ETERNA) ==========
-async function startClinSession() {
-  if (isStarting) return
+async function startClinSession(options?: { forceVersionRefresh?: boolean }) {
   if (manualDisconnect) return
 
+  clearReconnectTimer()
+  const myGen = ++sessionGeneration
   isStarting = true
   clinStatus = 'connecting'
   clinQrCode = null
   lastConnectionError = null
 
+  // Encerrar qualquer socket anterior de forma segura antes de abrir o novo
+  if (clinSocket) {
+    const prevSocket = clinSocket
+    clinSocket = null
+    try { prevSocket.end(undefined) } catch { /* */ }
+  }
+
   // Apenas criar o diretório se não existir — NUNCA apagar aqui
-  // (apagar só no /clin/connect explícito ou loggedOut)
   if (!fs.existsSync(AUTH_DIR)) {
     fs.mkdirSync(AUTH_DIR, { recursive: true })
   }
@@ -526,8 +708,14 @@ async function startClinSession() {
     if (state.creds.me && state.creds.me.id) {
       state.creds.registered = true
     }
-    const version = await resolveWhatsAppWebVersion()
-    console.log(`[Clin] 📡 Baileys v${version.join('.')} — iniciando sessão...`)
+    const version = await resolveWhatsAppWebVersion(Boolean(options?.forceVersionRefresh))
+
+    // Se outra chamada assumiu a geração enquanto buscávamos a versão, abortar silenciosamente
+    if (myGen !== sessionGeneration || manualDisconnect) {
+      return
+    }
+
+    console.log(`[Clin] 📡 Baileys v${version.join('.')} (gen=${myGen}) — iniciando sessão...`)
 
     const socket = makeWASocket({
       version,
@@ -549,25 +737,30 @@ async function startClinSession() {
 
     // ===== CONNECTION EVENTS =====
     socket.ev.on('connection.update', async (update: Partial<ConnectionState>) => {
+      if (myGen !== sessionGeneration) return
+
       const { connection, lastDisconnect, qr } = update
-      console.log(`[Clin] 🔄 connection.update:`, JSON.stringify({ connection, qr: !!qr, hasLastDisconnect: !!lastDisconnect }))
+      console.log(`[Clin] 🔄 connection.update (gen=${myGen}):`, JSON.stringify({ connection, qr: !!qr, hasLastDisconnect: !!lastDisconnect }))
 
       if (qr) {
+        isStarting = false
         clinQrCode = qr
         clinStatus = 'connecting'
-        console.log(`[Clin] 📱 QR Code gerado — escaneie pelo /clin/qr`)
+        lastConnectionError = null
+        console.log(`[Clin] 📱 QR Code gerado (gen=${myGen}) — escaneie pelo /clin/qr`)
       }
 
       if (connection === 'open') {
-        isStarting = false // Libertar guard
+        isStarting = false
         clinStatus = 'connected'
         clinQrCode = null
-        reconnectAttempt = 0 // Reset do contador
+        lastConnectionError = null
+        reconnectAttempt = 0
         clinPhoneNumber = socket.user?.id?.split(':')[0] || socket.user?.id?.split('@')[0] || null
         console.log(`[Clin] ✅ WhatsApp CONECTADO ETERNAMENTE (${clinPhoneNumber})`)
 
-        // Iniciar keep-alive
         startKeepAlive()
+        scheduleUploadAuthToSupabase()
 
         const supabase = getSupabase()
         if (supabase) {
@@ -589,26 +782,40 @@ async function startClinSession() {
       }
 
       if (connection === 'close') {
-        isStarting = false // Libertar guard para permitir reconexão
+        if (myGen !== sessionGeneration) return
+
+        isStarting = false
         stopKeepAlive()
-        clinSocket = null
+        if (clinSocket === socket) {
+          clinSocket = null
+        }
         clinQrCode = null
 
         const statusCode = (lastDisconnect?.error as any)?.output?.statusCode
         const errorMessage = (lastDisconnect?.error as any)?.message || 'unknown'
-        const isLoggedOut = statusCode === DisconnectReason.loggedOut
+        const isLoggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401 || statusCode === 403
+        const isRestartRequired = statusCode === DisconnectReason.restartRequired || statusCode === 515
+        const hasCreds = hasSavedAuthCreds()
+
+        console.log(`[Clin] ⚠️ Conexão fechada (gen=${myGen}, code=${statusCode}, loggedOut=${isLoggedOut}, restartRequired=${isRestartRequired}, hasCreds=${hasCreds}, error=${errorMessage})`)
+
+        // 1. 515 (restartRequired) — etapa normal obrigatória imediatamente após escanear o QR Code
+        if (isRestartRequired) {
+          lastConnectionError = null
+          clinStatus = 'connecting'
+          console.log('[Clin] 🔄 Pareamento concluído (515 restartRequired) — reconectando em 500ms com sessão recém-pareada...')
+          clearReconnectTimer()
+          reconnectTimer = setTimeout(() => {
+            reconnectTimer = null
+            startClinSession().catch(console.error)
+          }, 500)
+          return
+        }
+
         lastConnectionError = `code=${statusCode}, msg=${errorMessage}`
 
-        // 408 = QR refs attempts ended (QR expirou sem escanear ou sessão inválida)
-        // 401 = Unauthorized (credenciais inválidas)
-        // 440 = Session replaced
-        const isSessionInvalid = statusCode === 408 || statusCode === 401 || statusCode === 440
-
-        console.log(`[Clin] ⚠️ Conexão fechada (code=${statusCode}, loggedOut=${isLoggedOut}, sessionInvalid=${isSessionInvalid}, error=${errorMessage})`)
-
-        if (isLoggedOut || isSessionInvalid) {
-          // Sessão morreu: loggedOut pelo celular, QR expirou, ou auth inválido
-          // Limpar tudo e aguardar novo /clin/connect
+        // 2. Desconexão definitiva no celular (401/403 loggedOut)
+        if (isLoggedOut) {
           clinStatus = 'disconnected'
           clinPhoneNumber = null
           reconnectAttempt = 0
@@ -616,6 +823,7 @@ async function startClinSession() {
           if (fs.existsSync(AUTH_DIR)) {
             fs.rmSync(AUTH_DIR, { recursive: true, force: true })
           }
+          await clearAuthFromSupabase()
 
           const supabase = getSupabase()
           if (supabase) {
@@ -630,40 +838,54 @@ async function startClinSession() {
             } catch { /* best effort */ }
           }
 
-          console.log(`[Clin] 🔴 Sessão encerrada (${isLoggedOut ? 'loggedOut' : 'sessão inválida'}). Escaneie novamente via /clin/qr.`)
-        } else if (reconnectAttempt >= 10) {
-          // Limite de reconexão atingido — parar para evitar loop infinito
+          console.log('[Clin] 🔴 Sessão revogada/loggedOut. Credenciais locais e do Storage limpas; aguardando novo QR Code.')
+          return
+        }
+
+        // 3. Se deu 405, invalidar cache de versão WA Web para atualizar na próxima tentativa
+        if (statusCode === 405) {
+          cachedWaWebVersion = null
+          cachedWaWebVersionAt = 0
+        }
+
+        // 4. Sem credenciais pareadas (ex.: QR expirou com 408 ou falhou sem ninguém escanear) -> parar limpo sem martelar WhatsApp
+        if (!hasCreds && (statusCode === 408 || reconnectAttempt >= 2)) {
+          clinStatus = 'disconnected'
+          clinPhoneNumber = null
+          reconnectAttempt = 0
+          console.log(`[Clin] ⏸️ Sem sessão pareada (code=${statusCode}). Aguardando clique manual em Conectar WhatsApp.`)
+          return
+        }
+
+        // 5. Limite de tentativas atingido em sessão pareada -> pausar SEM apagar AUTH_DIR
+        if (reconnectAttempt >= 10) {
           clinStatus = 'disconnected'
           reconnectAttempt = 0
-          
-          if (fs.existsSync(AUTH_DIR)) {
-            fs.rmSync(AUTH_DIR, { recursive: true, force: true })
-          }
-          
-          console.log(`[Clin] 🔴 Limite de reconexão atingido. Limpando auth. Reconecte via /clin/connect.`)
-        } else {
-          // Erro temporário: reconecta com backoff
-          reconnectAttempt++
-          // Backoff: 2s, 4s, 8s, 16s, 30s (max 30s entre tentativas)
-          const delay = Math.min(2000 * Math.pow(2, reconnectAttempt - 1), 30_000)
-          
-          console.log(`[Clin] 🔄 Reconexão #${reconnectAttempt} em ${delay / 1000}s...`)
-          
-          clinStatus = 'connecting'
-          setTimeout(() => {
-            startClinSession().catch((err) => {
-              console.error('[Clin] Erro na reconexão:', err)
-              // Mesmo com erro, tenta de novo
-              setTimeout(() => startClinSession().catch(console.error), 10_000)
-            })
-          }, delay)
+          console.log('[Clin] 🔴 Limite de 10 reconexões atingido. Credenciais preservadas; aguardando auto-cura do Sentinela.')
+          return
         }
+
+        // 6. Erro transitório: reconectar com backoff preservando AUTH_DIR
+        reconnectAttempt++
+        const backoffMs = Math.min(2000 * Math.pow(2, reconnectAttempt - 1), 30_000)
+        console.log(`[Clin] 🔄 Reconexão #${reconnectAttempt} em ${backoffMs / 1000}s...`)
+        clinStatus = 'connecting'
+        clearReconnectTimer()
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null
+          startClinSession({ forceVersionRefresh: statusCode === 405 }).catch((err) => {
+            console.error('[Clin] Erro na reconexão:', err)
+          })
+        }, backoffMs)
       }
     })
 
     socket.ev.on('creds.update', async () => {
+      if (myGen !== sessionGeneration) return
       await saveCreds()
-      uploadAuthToSupabase().catch(() => {})
+      if (state.creds.me && state.creds.me.id) {
+        scheduleUploadAuthToSupabase()
+      }
     })
 
     // ===== MAPEAMENTO LID -> TELEFONE REAL (CONTATOS DO BAILEYS) =====
@@ -679,6 +901,7 @@ async function startClinSession() {
 
     // ===== LISTENER DE MENSAGENS =====
     socket.ev.on('messages.upsert', async (m) => {
+      if (myGen !== sessionGeneration) return
       for (const msg of m.messages) {
         if (msg.key.remoteJid?.endsWith('@g.us')) continue
         if (msg.key.remoteJid === 'status@broadcast') continue
@@ -764,15 +987,23 @@ async function startClinSession() {
 
     console.log(`[Clin] 🤖 Listener ativado — sessão eterna habilitada`)
 
-  } catch (err) {
+  } catch (err: any) {
+    if (myGen !== sessionGeneration) return
     console.error('[Clin] ❌ Erro ao criar sessão:', err)
+    isStarting = false
     clinStatus = 'disconnected'
-    
-    // Reconectar mesmo quando o startClinSession dá erro
-    const delay = Math.min(5000 * Math.pow(2, reconnectAttempt), 60_000)
-    reconnectAttempt++
-    console.log(`[Clin] 🔄 Tentando novamente em ${delay / 1000}s...`)
-    setTimeout(() => startClinSession().catch(console.error), delay)
+    lastConnectionError = err?.message || 'Erro ao criar sessão Baileys'
+
+    if (hasSavedAuthCreds() && reconnectAttempt < 10) {
+      const backoffMs = Math.min(5000 * Math.pow(2, reconnectAttempt), 60_000)
+      reconnectAttempt++
+      console.log(`[Clin] 🔄 Tentando novamente em ${backoffMs / 1000}s...`)
+      clearReconnectTimer()
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null
+        startClinSession().catch(console.error)
+      }, backoffMs)
+    }
   }
 }
 
@@ -785,6 +1016,10 @@ export function setupClinRoutes(app: Express) {
       connected: clinStatus === 'connected',
       conversations_active: conversations.size,
       reconnect_attempts: reconnectAttempt,
+      has_saved_auth: hasSavedAuthCreds(),
+      has_qr_code: !!clinQrCode,
+      wa_version: lastResolvedWaVersion,
+      wa_version_source: lastWaVersionSource,
       last_connection_error: lastConnectionError,
       uptime: process.uptime(),
     })
@@ -795,17 +1030,15 @@ export function setupClinRoutes(app: Express) {
       return res.json({ status: 'connected', qr: null, phone_number: clinPhoneNumber })
     }
 
-    // Se está "connecting" mas sem QR e sem socket (sessão travada pós-redeploy), resetar
-    if (clinStatus === 'connecting' && !clinQrCode && !clinSocket) {
+    // Se está "connecting" mas sem QR e sem socket (sessão travada), resetar
+    if (clinStatus === 'connecting' && !clinQrCode && !clinSocket && !isStarting) {
       console.log('[Clin] ⚠️ Sessão travada em connecting sem socket — resetando...')
-      isStarting = false
       clinStatus = 'disconnected'
     }
 
     // Iniciar sessão se necessário
     if (!clinQrCode && clinStatus !== 'connecting') {
       manualDisconnect = false
-      isStarting = false // Garantir que não está travado
       startClinSession().catch(console.error)
     }
 
@@ -823,13 +1056,18 @@ export function setupClinRoutes(app: Express) {
       try {
         const QRCode = await import('qrcode')
         const qrDataUri = await QRCode.toDataURL(clinQrCode, { width: 300, margin: 2 })
-        return res.json({ status: 'connecting', qr: qrDataUri })
+        return res.json({ status: 'connecting', qr: qrDataUri, wa_version: lastResolvedWaVersion })
       } catch {
         return res.json({ status: 'connecting', qr: null, raw_qr: clinQrCode })
       }
     }
 
-    res.json({ status: clinStatus, qr: null, last_connection_error: lastConnectionError })
+    res.json({
+      status: clinStatus,
+      qr: null,
+      wa_version: lastResolvedWaVersion,
+      last_connection_error: lastConnectionError,
+    })
   })
 
   // Debug endpoint
@@ -840,8 +1078,12 @@ export function setupClinRoutes(app: Express) {
       manualDisconnect,
       hasSocket: !!clinSocket,
       hasQrCode: !!clinQrCode,
+      hasSavedAuth: hasSavedAuthCreds(),
       phoneNumber: clinPhoneNumber,
       reconnectAttempt,
+      sessionGeneration,
+      waVersion: lastResolvedWaVersion,
+      waVersionSource: lastWaVersionSource,
       lastConnectionError,
       authDirExists: fs.existsSync(AUTH_DIR),
       authCredsExists: fs.existsSync(path.join(AUTH_DIR, 'creds.json')),
@@ -859,56 +1101,140 @@ export function setupClinRoutes(app: Express) {
       req.query?.preserveAuth === 'true' ||
       req.body?.preserveAuth === true
 
-    isStarting = false
-    if (clinSocket) {
-      try { clinSocket.end(undefined) } catch { /* */ }
-      clinSocket = null
-    }
-
     if (preserveAuth) {
-      if (!fs.existsSync(path.join(AUTH_DIR, 'creds.json'))) {
+      // Auto-cura do Sentinela: NUNCA interromper um QR Code/pareamento já em curso
+      if (clinQrCode || isStarting) {
+        return res.json({
+          status: clinStatus,
+          preserve_auth: true,
+          skipped: true,
+          reason: 'pairing_in_progress',
+          message: 'Pareamento ou inicialização já em andamento; socket preservado.',
+        })
+      }
+
+      if (!hasSavedAuthCreds()) {
         await downloadAuthFromSupabase()
       }
-    } else {
-      // Limpar sessão anterior para forçar novo QR limpo
-      if (fs.existsSync(AUTH_DIR)) {
-        fs.rmSync(AUTH_DIR, { recursive: true, force: true })
+
+      // Se não há credenciais pareadas locais nem no Storage, não abrir loop infinito esperando QR
+      if (!hasSavedAuthCreds()) {
+        clinStatus = 'disconnected'
+        return res.json({
+          status: 'disconnected',
+          preserve_auth: true,
+          skipped: true,
+          needs_qr: true,
+          message: 'Sem credenciais salvas. Necessário escanear QR Code manualmente no painel.',
+        })
       }
+
+      reconnectAttempt = 0
+      startClinSession().catch(console.error)
+      return res.json({
+        status: 'connecting',
+        preserve_auth: true,
+        message: 'Reconectando preservando credenciais.',
+      })
+    }
+
+    // Reconexão manual (botão Conectar WhatsApp): limpa sessão anterior para gerar QR Code novo e limpo
+    clearReconnectTimer()
+    sessionGeneration++
+    isStarting = false
+    clinQrCode = null
+    lastConnectionError = null
+    if (clinSocket) {
+      const oldSock = clinSocket
+      clinSocket = null
+      try { oldSock.end(undefined) } catch { /* */ }
+    }
+    if (fs.existsSync(AUTH_DIR)) {
+      fs.rmSync(AUTH_DIR, { recursive: true, force: true })
     }
     reconnectAttempt = 0
 
     startClinSession().catch(console.error)
     res.json({
       status: 'connecting',
-      preserve_auth: preserveAuth,
-      message: preserveAuth
-        ? 'Reconectando preservando credenciais.'
-        : 'Iniciando. Acesse /clin/qr para QR Code.',
+      preserve_auth: false,
+      message: 'Iniciando sessão limpa. Acesse /clin/qr para QR Code.',
+    })
+  })
+
+  // Soft-restart seguro para cron quinzenal: recicla o socket em memória SEM fazer logout e SEM apagar credenciais
+  app.post('/clin/soft-restart', async (_req, res) => {
+    if (clinQrCode || isStarting) {
+      return res.json({
+        status: clinStatus,
+        skipped: true,
+        reason: 'pairing_in_progress',
+        message: 'Pareamento em curso; soft-restart ignorado.',
+      })
+    }
+
+    if (!hasSavedAuthCreds()) {
+      await downloadAuthFromSupabase()
+    }
+
+    if (!hasSavedAuthCreds()) {
+      return res.json({
+        status: clinStatus,
+        skipped: true,
+        reason: 'no_saved_auth',
+        message: 'Sem credenciais salvas para reciclar.',
+      })
+    }
+
+    manualDisconnect = false
+    clearReconnectTimer()
+    stopKeepAlive()
+    sessionGeneration++
+    isStarting = false
+    if (clinSocket) {
+      const oldSock = clinSocket
+      clinSocket = null
+      try { oldSock.end(undefined) } catch { /* */ }
+    }
+    reconnectAttempt = 0
+
+    await new Promise((r) => setTimeout(r, 1500))
+    startClinSession().catch(console.error)
+
+    return res.json({
+      status: 'connecting',
+      soft_restart: true,
+      message: 'Socket reciclado preservando credenciais autenticadas (sem logout).',
     })
   })
 
   app.post('/clin/disconnect', async (_req, res) => {
     manualDisconnect = true // Bloqueia reconexão automática
+    clearReconnectTimer()
+    sessionGeneration++
     stopKeepAlive()
 
     if (clinSocket) {
+      const oldSock = clinSocket
+      clinSocket = null
       try {
-        await clinSocket.logout()
+        await oldSock.logout()
       } catch {
-        try { clinSocket.end(undefined) } catch { /* */ }
+        try { oldSock.end(undefined) } catch { /* */ }
       }
     }
 
-    clinSocket = null
     clinStatus = 'disconnected'
     clinPhoneNumber = null
     clinQrCode = null
     reconnectAttempt = 0
+    isStarting = false
     conversations.clear()
 
     if (fs.existsSync(AUTH_DIR)) {
       fs.rmSync(AUTH_DIR, { recursive: true, force: true })
     }
+    await clearAuthFromSupabase()
 
     res.json({ status: 'disconnected' })
   })
@@ -1037,7 +1363,7 @@ export function setupClinRoutes(app: Express) {
     }
   })
 
-  console.log(`[Clin] 📡 Rotas: /clin/status, /clin/qr, /clin/connect, /clin/disconnect, /clin/send, /clin/send-image`)
+  console.log(`[Clin] 📡 Rotas: /clin/status, /clin/qr, /clin/connect, /clin/soft-restart, /clin/disconnect, /clin/send, /clin/send-image`)
 }
 
 // ========== AUTO-START ==========
@@ -1045,5 +1371,11 @@ export async function initClin() {
   manualDisconnect = false
   console.log(`[Clin] 🚀 Inicializando bot... Baixando credenciais do Supabase Storage...`)
   await downloadAuthFromSupabase()
-  startClinSession().catch(console.error)
+  if (hasSavedAuthCreds()) {
+    console.log('[Clin] 🔑 Credenciais pareadas encontradas — reconectando automaticamente...')
+    startClinSession().catch(console.error)
+  } else {
+    clinStatus = 'disconnected'
+    console.log('[Clin] ⏸️ Nenhuma sessão pareada encontrada. Pronto e aguardando conexão via QR Code no painel.')
+  }
 }
