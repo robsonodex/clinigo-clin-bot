@@ -8,7 +8,7 @@
 import express from 'express'
 import cors from 'cors'
 import dotenv from 'dotenv'
-import { setupClinRoutes, initClin } from './clin-chatbot'
+import { setupClinRoutes, initClin } from './clin-chatbot.js'
 
 dotenv.config()
 

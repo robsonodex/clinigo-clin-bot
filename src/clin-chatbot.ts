@@ -19,7 +19,7 @@ import makeWASocket, {
   type ConnectionState,
 } from '@whiskeysockets/baileys'
 import { createClient } from '@supabase/supabase-js'
-import pino from 'pino'
+import { pino } from 'pino'
 import * as fs from 'fs'
 import * as path from 'path'
 import type { Express } from 'express'
@@ -129,6 +129,31 @@ function getSupabase() {
   return createClient(url, key)
 }
 
+// Helper para listar todos os arquivos de uma pasta no Supabase Storage (evita truncamento no limite padrao de 100)
+async function listAllStorageFiles(
+  supabase: any,
+  bucket: string,
+  folder: string
+): Promise<{ name: string }[]> {
+  const all: { name: string }[] = []
+  const pageSize = 1000
+  for (let offset = 0; offset < 10_000; offset += pageSize) {
+    const { data, error } = await supabase.storage
+      .from(bucket)
+      .list(folder, { limit: pageSize, offset })
+    if (error || !data || data.length === 0) break
+    all.push(...data)
+    if (data.length < pageSize) break
+  }
+  return all
+}
+
+async function runInBatches<T>(items: T[], batchSize: number, worker: (item: T) => Promise<void>) {
+  for (let i = 0; i < items.length; i += batchSize) {
+    await Promise.all(items.slice(i, i + batchSize).map(worker))
+  }
+}
+
 // ========== SUPABASE STORAGE AUTH PERSISTENCE ==========
 async function downloadAuthFromSupabase(): Promise<boolean> {
   const supabase = getSupabase()
@@ -141,14 +166,12 @@ async function downloadAuthFromSupabase(): Promise<boolean> {
       fs.mkdirSync(AUTH_DIR, { recursive: true })
     }
 
-    // 1. Restaurar pasta multi-file (clin-sales-bot-files) com chaves pre-key/session
-    const { data: files, error } = await supabase.storage
-      .from('whatsapp-sessions')
-      .list('clin-sales-bot-files')
+    // 1. Restaurar pasta multi-file (clin-sales-bot-files) incluindo pre-key, session, lid-mapping, device-list e tctoken
+    const files = await listAllStorageFiles(supabase, 'whatsapp-sessions', 'clin-sales-bot-files')
 
-    if (!error && files && files.length > 0) {
-      for (const file of files) {
-        if (file.name.startsWith('.')) continue
+    if (files.length > 0) {
+      const validFiles = files.filter((f) => f.name && !f.name.startsWith('.'))
+      await runInBatches(validFiles, 10, async (file) => {
         const { data: fileData, error: downloadErr } = await supabase.storage
           .from('whatsapp-sessions')
           .download(`clin-sales-bot-files/${file.name}`)
@@ -157,8 +180,8 @@ async function downloadAuthFromSupabase(): Promise<boolean> {
           const buffer = Buffer.from(await fileData.arrayBuffer())
           fs.writeFileSync(path.join(AUTH_DIR, file.name), buffer)
         }
-      }
-      console.log(`[Clin] 📥 Credenciais multi-file restauradas do Supabase Storage (${files.length} arquivos)`)
+      })
+      console.log(`[Clin] Credenciais multi-file restauradas do Supabase Storage (${validFiles.length} arquivos)`)
       restoredAny = true
     }
 
@@ -259,18 +282,17 @@ async function uploadAuthToSupabase() {
       ])
     }
 
-    const files = fs.readdirSync(AUTH_DIR)
-    for (const file of files) {
-      if (file.startsWith('.')) continue
+    const files = fs.readdirSync(AUTH_DIR).filter((file) => !file.startsWith('.'))
+    await runInBatches(files, 10, async (file) => {
       const filePath = path.join(AUTH_DIR, file)
-      if (fs.statSync(filePath).isFile()) {
+      if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
         const content = fs.readFileSync(filePath)
         await supabase.storage
           .from('whatsapp-sessions')
           .upload(`clin-sales-bot-files/${file}`, content, { upsert: true })
       }
-    }
-    console.log(`[Clin] 📤 Credenciais sincronizadas com Supabase Storage`)
+    })
+    console.log(`[Clin] Credenciais sincronizadas com Supabase Storage (${files.length} arquivos)`)
   } catch (err: any) {
     console.error(`[Clin] Erro ao subir credenciais para Supabase:`, err.message)
   }
@@ -301,16 +323,14 @@ async function clearAuthFromSupabase() {
         'clin-sales-bot/default_auth_info.json',
       ])
 
-    const { data: files } = await supabase.storage
-      .from('whatsapp-sessions')
-      .list('clin-sales-bot-files')
+    const files = await listAllStorageFiles(supabase, 'whatsapp-sessions', 'clin-sales-bot-files')
 
-    if (files && files.length > 0) {
+    if (files.length > 0) {
       const paths = files
         .filter((f) => f.name && !f.name.startsWith('.'))
         .map((f) => `clin-sales-bot-files/${f.name}`)
-      if (paths.length > 0) {
-        await supabase.storage.from('whatsapp-sessions').remove(paths)
+      for (let i = 0; i < paths.length; i += 200) {
+        await supabase.storage.from('whatsapp-sessions').remove(paths.slice(i, i + 200))
       }
     }
     console.log('[Clin] 🧹 Credenciais antigas removidas do Supabase Storage')
@@ -380,6 +400,98 @@ function extractMessageText(msg: any): string {
     || message.imageMessage?.caption
     || message.videoMessage?.caption
     || ''
+}
+
+// ========== RESOLUCAO RESILIENTE DE JID / LID E ENVIO ==========
+async function resolveTargetJids(socket: WASocket, rawPhoneOrJid: string): Promise<string[]> {
+  const candidates: string[] = []
+  const addCandidate = (jid?: string | null) => {
+    if (!jid) return
+    if (!candidates.includes(jid)) candidates.push(jid)
+  }
+
+  if (rawPhoneOrJid.includes('@')) {
+    addCandidate(rawPhoneOrJid)
+    if (rawPhoneOrJid.endsWith('@s.whatsapp.net')) {
+      try {
+        const lidMap = (socket as any).signalRepository?.lidMapping
+        const lid = lidMap?.getLIDForPN ? await lidMap.getLIDForPN(rawPhoneOrJid) : null
+        if (lid) addCandidate(lid)
+      } catch { /* best effort */ }
+    }
+    return candidates
+  }
+
+  const cleanPhone = rawPhoneOrJid.replace(/\D/g, '')
+  const fullPhone = cleanPhone.startsWith('55') ? cleanPhone : `55${cleanPhone}`
+  let primaryJid = `${fullPhone}@s.whatsapp.net`
+
+  try {
+    const checkResult = await socket.onWhatsApp(fullPhone)
+    const first = checkResult && checkResult.length > 0 ? checkResult[0] : null
+
+    if (first?.exists && first.jid) {
+      primaryJid = first.jid
+      if ((first as any).lid) addCandidate((first as any).lid)
+    } else if (fullPhone.length === 13) {
+      const semNove = fullPhone.substring(0, 4) + fullPhone.substring(5)
+      const checkSemNove = await socket.onWhatsApp(semNove)
+      const resSemNove = checkSemNove && checkSemNove.length > 0 ? checkSemNove[0] : null
+      if (resSemNove?.exists && resSemNove.jid) {
+        primaryJid = resSemNove.jid
+        if ((resSemNove as any).lid) addCandidate((resSemNove as any).lid)
+      }
+    } else if (fullPhone.length === 12) {
+      const comNove = fullPhone.substring(0, 4) + '9' + fullPhone.substring(4)
+      const checkComNove = await socket.onWhatsApp(comNove)
+      const resComNove = checkComNove && checkComNove.length > 0 ? checkComNove[0] : null
+      if (resComNove?.exists && resComNove.jid) {
+        primaryJid = resComNove.jid
+        if ((resComNove as any).lid) addCandidate((resComNove as any).lid)
+      }
+    }
+  } catch (err: any) {
+    console.error('[Clin] Erro ao consultar onWhatsApp, usando JID padrao:', err?.message || err)
+  }
+
+  addCandidate(primaryJid)
+
+  try {
+    const lidMap = (socket as any).signalRepository?.lidMapping
+    if (lidMap?.getLIDForPN && primaryJid.endsWith('@s.whatsapp.net')) {
+      const mappedLid = await lidMap.getLIDForPN(primaryJid)
+      if (mappedLid) addCandidate(mappedLid)
+    }
+  } catch { /* best effort */ }
+
+  return candidates
+}
+
+async function sendTextResilient(
+  socket: WASocket,
+  rawTarget: string,
+  text: string,
+  options?: { trackAsBot?: boolean }
+): Promise<{ jid: string; messageId: string | null }> {
+  const trackAsBot = options?.trackAsBot !== false
+  const jids = await resolveTargetJids(socket, rawTarget)
+  let lastError: any = null
+
+  for (const jid of jids) {
+    try {
+      const sent = await socket.sendMessage(jid, { text, linkPreview: null } as any)
+      const messageId = sent?.key?.id || null
+      if (trackAsBot) {
+        trackBotSentId(messageId)
+      }
+      return { jid, messageId }
+    } catch (err: any) {
+      lastError = err
+      console.error(`[Clin] Falha no envio para ${jid}:`, err?.message || err)
+    }
+  }
+
+  throw lastError || new Error('Falha ao enviar mensagem pelo WhatsApp')
 }
 
 // ========== HANDLER DE MENSAGENS ==========
@@ -454,7 +566,7 @@ async function handleIncomingMessage(
       }
 
       try {
-        const sent = await socket.sendMessage(senderJid, { text: messages[i] })
+        const sent = await socket.sendMessage(senderJid, { text: messages[i], linkPreview: null } as any)
         trackBotSentId(sent?.key?.id)
       } catch (sendErr: any) {
         console.error(`[Clin] Falha ao enviar para JID ${senderJid}:`, sendErr?.message || sendErr)
@@ -462,7 +574,7 @@ async function handleIncomingMessage(
           const fallbackJid = `${resolvedPhone}@s.whatsapp.net`
           console.log(`[Clin] Tentando fallback para JID real: ${fallbackJid}`)
           try {
-            const sentFallback = await socket.sendMessage(fallbackJid, { text: messages[i] })
+            const sentFallback = await socket.sendMessage(fallbackJid, { text: messages[i], linkPreview: null } as any)
             trackBotSentId(sentFallback?.key?.id)
           } catch (err2) {
             console.error(`[Clin] Falha também no fallback ${fallbackJid}:`, err2)
@@ -481,7 +593,7 @@ async function handleIncomingMessage(
         try {
           for (let i = 0; i < data.followUpMessages.length; i++) {
             if (i > 0) await delay(1500)
-            const sentFollow = await socket.sendMessage(senderJid, { text: data.followUpMessages[i] })
+            const sentFollow = await socket.sendMessage(senderJid, { text: data.followUpMessages[i], linkPreview: null } as any)
             trackBotSentId(sentFollow?.key?.id)
           }
           console.log(`[Clin] Follow-up enviado para ${senderKey}`)
@@ -507,7 +619,6 @@ async function handleIncomingMessage(
         const specialistPhone = rawSpecialist === '5521965532247' || rawSpecialist === '21965532247'
           ? '5521966960684'
           : (rawSpecialist.startsWith('55') ? rawSpecialist : `55${rawSpecialist}`)
-        const specialistJid = `${specialistPhone}@s.whatsapp.net`
 
         let specialistText = ''
         const leadNameDisplay = lead.nome || pushName || 'Não informado'
@@ -541,9 +652,8 @@ async function handleIncomingMessage(
             `https://clinigo.app/system-master-hub/chatbot`
         }
 
-        const sentAlert = await socket.sendMessage(specialistJid, { text: specialistText })
-        trackBotSentId(sentAlert?.key?.id)
-        console.log(`[Clin] Notificação enviada para Especialista (${specialistPhone}). Telefone final: ${finalPhone || 'NENHUM'}`)
+        const sentSpec = await sendTextResilient(socket, specialistPhone, specialistText, { trackAsBot: true })
+        console.log(`[Clin] Notificacao enviada para Especialista (${sentSpec.jid}). Telefone final: ${finalPhone || 'NENHUM'}`)
       } catch (specErr: any) {
         console.error(`[Clin] Erro ao enviar notificação para o Especialista:`, specErr?.message || specErr)
       }
@@ -553,8 +663,9 @@ async function handleIncomingMessage(
     console.error(`[Clin] Erro ao chamar API:`, err)
     try { await socket.sendPresenceUpdate('paused', senderJid) } catch { /* */ }
     const sentFallback = await socket.sendMessage(senderJid, {
-      text: 'Olá! Como posso te ajudar hoje?\n\n1 — O que é o CliniGo\n2 — Planos e preços\n3 — Teste grátis de 7 dias\n4 — Funcionalidades\n5 — Falar com especialista'
-    })
+      text: 'Olá! Como posso te ajudar hoje?\n\n1 — O que é o CliniGo\n2 — Planos e preços\n3 — Teste grátis de 7 dias\n4 — Funcionalidades\n5 — Falar com especialista',
+      linkPreview: null,
+    } as any)
     trackBotSentId(sentFallback?.key?.id)
   } finally {
     try { await socket.sendPresenceUpdate('paused', senderJid) } catch { /* best effort */ }
@@ -632,7 +743,7 @@ async function resolveWhatsAppWebVersion(forceRefresh = false): Promise<[number,
 
   // Fonte 2: fetchLatestWaWebVersion (somente se isLatest === true e >= piso moderno)
   try {
-    const waWeb = await fetchLatestWaWebVersion({ timeout: 7000 })
+    const waWeb = await fetchLatestWaWebVersion({ signal: AbortSignal.timeout(7000) })
     if (
       waWeb?.isLatest === true &&
       Array.isArray(waWeb.version) &&
@@ -653,7 +764,7 @@ async function resolveWhatsAppWebVersion(forceRefresh = false): Promise<[number,
 
   // Fonte 3: fetchLatestBaileysVersion (somente se isLatest === true e >= piso moderno)
   try {
-    const baileys = await fetchLatestBaileysVersion({ timeout: 7000 })
+    const baileys = await fetchLatestBaileysVersion({ signal: AbortSignal.timeout(7000) })
     if (
       baileys?.isLatest === true &&
       Array.isArray(baileys.version) &&
@@ -724,10 +835,13 @@ async function startClinSession(options?: { forceVersionRefresh?: boolean }) {
         keys: makeCacheableSignalKeyStore(state.keys, logger as any),
       },
       logger: logger as any,
-      printQRInTerminal: true,
       browser: ['Ubuntu', 'Chrome', '22.0.0'],
       generateHighQualityLinkPreview: false,
       syncFullHistory: false,
+      shouldSyncHistoryMessage: () => false,
+      fireInitQueries: false,
+      shouldIgnoreJid: (jid: string) =>
+        !jid || jid.endsWith('@g.us') || jid === 'status@broadcast' || jid.endsWith('@newsletter'),
       keepAliveIntervalMs: 30_000,
       retryRequestDelayMs: 500,
       connectTimeoutMs: 120_000,
@@ -898,6 +1012,11 @@ async function startClinSession(options?: { forceVersionRefresh?: boolean }) {
     socket.ev.on('messaging-history.set', ({ contacts }) => {
       for (const c of contacts || []) registerContactMapping(c as any)
     })
+    ;(socket.ev as any).on('lid-mapping.update', (mapping: { lid?: string; pn?: string }) => {
+      if (mapping?.lid && mapping?.pn) {
+        registerContactMapping({ lid: mapping.lid, phoneNumber: mapping.pn })
+      }
+    })
 
     // ===== LISTENER DE MENSAGENS =====
     socket.ev.on('messages.upsert', async (m) => {
@@ -913,7 +1032,8 @@ async function startClinSession(options?: { forceVersionRefresh?: boolean }) {
           const remoteJid = msg.key.remoteJid || ''
           const remoteDigits = remoteJid.split('@')[0].split(':')[0]
           const ownDigits = (clinPhoneNumber || '').replace(/\D/g, '')
-          if (!remoteJid || (ownDigits && remoteDigits === ownDigits)) continue
+          const ownLidDigits = (socket.user?.lid || '').split('@')[0].split(':')[0]
+          if (!remoteJid || (ownDigits && remoteDigits === ownDigits) || (ownLidDigits && remoteDigits === ownLidDigits)) continue
 
           const mappedPhone = lidToPhoneMap.get(remoteDigits) || normalizeRealPhone(remoteJid)
           const sessionIdsToPause = Array.from(
@@ -1020,6 +1140,7 @@ export function setupClinRoutes(app: Express) {
       has_qr_code: !!clinQrCode,
       wa_version: lastResolvedWaVersion,
       wa_version_source: lastWaVersionSource,
+      baileys_version: '7.2.1',
       last_connection_error: lastConnectionError,
       uptime: process.uptime(),
     })
@@ -1240,7 +1361,7 @@ export function setupClinRoutes(app: Express) {
   })
 
   app.post('/clin/send', async (req, res) => {
-    const { to, text } = req.body
+    const { to, text, pauseBot } = req.body
     if (!to || !text) {
       return res.status(400).json({ error: 'Parâmetros "to" e "text" são obrigatórios' })
     }
@@ -1248,51 +1369,11 @@ export function setupClinRoutes(app: Express) {
       return res.status(400).json({ error: 'WhatsApp não está conectado' })
     }
     try {
-      // Limpar número para conter apenas dígitos
-      const cleanPhone = to.replace(/\D/g, '')
-      const fullPhone = cleanPhone.startsWith('55') ? cleanPhone : `55${cleanPhone}`
-      let formattedJid = `${fullPhone}@s.whatsapp.net`
-
-      // 🔍 Validar e corrigir nono dígito usando onWhatsApp do Baileys
-      try {
-        const checkResult = await clinSocket.onWhatsApp(fullPhone)
-        const result = checkResult && checkResult.length > 0 ? checkResult[0] : null
-        
-        if (result?.exists) {
-          formattedJid = result.jid
-          console.log(`[Clin] 🔍 onWhatsApp encontrou JID exato: ${formattedJid}`)
-        } else if (fullPhone.length === 13) {
-          // Tentar sem o 9 (muito comum no Brasil em DDDs fora de SP/RJ)
-          const semNove = fullPhone.substring(0, 4) + fullPhone.substring(5)
-          const checkSemNove = await clinSocket.onWhatsApp(semNove)
-          const resSemNove = checkSemNove && checkSemNove.length > 0 ? checkSemNove[0] : null
-          
-          if (resSemNove?.exists) {
-            formattedJid = resSemNove.jid
-            console.log(`[Clin] 🔄 Número corrigido automaticamente (removido 9): ${semNove} -> JID: ${formattedJid}`)
-          } else {
-            console.log(`[Clin] ⚠️ Número ${fullPhone} não foi encontrado pelo Meta, trying default.`)
-          }
-        } else if (fullPhone.length === 12) {
-          // Tentar com o 9
-          const comNove = fullPhone.substring(0, 4) + '9' + fullPhone.substring(4)
-          const checkComNove = await clinSocket.onWhatsApp(comNove)
-          const resComNove = checkComNove && checkComNove.length > 0 ? checkComNove[0] : null
-          
-          if (resComNove?.exists) {
-            formattedJid = resComNove.jid
-            console.log(`[Clin] 🔄 Número corrigido automaticamente (adicionado 9): ${comNove} -> JID: ${formattedJid}`)
-          } else {
-            console.log(`[Clin] ⚠️ Número ${fullPhone} não foi encontrado pelo Meta, trying default.`)
-          }
-        }
-      } catch (err: any) {
-        console.error('[Clin] Erro ao consultar onWhatsApp, usando JID padrão:', err.message)
-      }
-      
-      await clinSocket.sendMessage(formattedJid, { text })
-      console.log(`[Clin] 🚀 Mensagem enviada manualmente para ${formattedJid}: ${text.substring(0, 50)}`)
-      res.json({ success: true })
+      const sent = await sendTextResilient(clinSocket, String(to), String(text), {
+        trackAsBot: pauseBot !== true,
+      })
+      console.log(`[Clin] Mensagem enviada via /clin/send para ${sent.jid}`)
+      res.json({ success: true, jid: sent.jid, messageId: sent.messageId })
     } catch (err: any) {
       console.error('[Clin] Erro ao enviar mensagem manual:', err)
       res.status(500).json({ error: err.message || 'Erro ao enviar mensagem' })
@@ -1301,7 +1382,7 @@ export function setupClinRoutes(app: Express) {
 
   // ===== ENVIO DE IMAGEM =====
   app.post('/clin/send-image', async (req, res) => {
-    const { to, imageBase64, caption } = req.body
+    const { to, imageBase64, caption, pauseBot } = req.body
     if (!to || !imageBase64) {
       return res.status(400).json({ error: 'Parâmetros "to" e "imageBase64" são obrigatórios' })
     }
@@ -1309,54 +1390,33 @@ export function setupClinRoutes(app: Express) {
       return res.status(400).json({ error: 'WhatsApp não está conectado' })
     }
     try {
-      // Limpar número para conter apenas dígitos
-      const cleanPhone = to.replace(/\D/g, '')
-      const fullPhone = cleanPhone.startsWith('55') ? cleanPhone : `55${cleanPhone}`
-      let formattedJid = `${fullPhone}@s.whatsapp.net`
-
-      // Validar e corrigir nono dígito usando onWhatsApp do Baileys
-      try {
-        const checkResult = await clinSocket.onWhatsApp(fullPhone)
-        const result = checkResult && checkResult.length > 0 ? checkResult[0] : null
-        
-        if (result?.exists) {
-          formattedJid = result.jid
-          console.log(`[Clin] 🔍 onWhatsApp encontrou JID exato: ${formattedJid}`)
-        } else if (fullPhone.length === 13) {
-          const semNove = fullPhone.substring(0, 4) + fullPhone.substring(5)
-          const checkSemNove = await clinSocket.onWhatsApp(semNove)
-          const resSemNove = checkSemNove && checkSemNove.length > 0 ? checkSemNove[0] : null
-          
-          if (resSemNove?.exists) {
-            formattedJid = resSemNove.jid
-            console.log(`[Clin] 🔄 Número corrigido (removido 9): ${semNove} -> JID: ${formattedJid}`)
-          }
-        } else if (fullPhone.length === 12) {
-          const comNove = fullPhone.substring(0, 4) + '9' + fullPhone.substring(4)
-          const checkComNove = await clinSocket.onWhatsApp(comNove)
-          const resComNove = checkComNove && checkComNove.length > 0 ? checkComNove[0] : null
-          
-          if (resComNove?.exists) {
-            formattedJid = resComNove.jid
-            console.log(`[Clin] 🔄 Número corrigido (adicionado 9): ${comNove} -> JID: ${formattedJid}`)
-          }
-        }
-      } catch (err: any) {
-        console.error('[Clin] Erro ao consultar onWhatsApp, usando JID padrão:', err.message)
-      }
-
-      // Higienizar a string base64 contra prefixos data-URI ou espaços em branco
+      const jids = await resolveTargetJids(clinSocket, String(to))
       const cleanBase64 = imageBase64.replace(/^data:image\/[a-z]+;base64,/, '').trim()
       const imageBuffer = Buffer.from(cleanBase64, 'base64')
-      
-      await clinSocket.sendMessage(formattedJid, {
-        image: imageBuffer,
-        caption: caption || '',
-        mimetype: 'image/jpeg'
-      })
 
-      console.log(`[Clin] 🖼️ Imagem enviada para ${formattedJid} (${Math.round(imageBuffer.length / 1024)}KB)`)
-      res.json({ success: true })
+      let sentJid = jids[0]
+      let lastError: any = null
+      for (const candidateJid of jids) {
+        try {
+          const sent = await clinSocket.sendMessage(candidateJid, {
+            image: imageBuffer,
+            caption: caption || '',
+            mimetype: 'image/jpeg'
+          })
+          if (pauseBot !== true) {
+            trackBotSentId(sent?.key?.id)
+          }
+          sentJid = candidateJid
+          lastError = null
+          break
+        } catch (err: any) {
+          lastError = err
+        }
+      }
+      if (lastError) throw lastError
+
+      console.log(`[Clin] Imagem enviada para ${sentJid} (${Math.round(imageBuffer.length / 1024)}KB)`)
+      res.json({ success: true, jid: sentJid })
     } catch (err: any) {
       console.error('[Clin] Erro ao enviar imagem:', err)
       res.status(500).json({ error: err.message || 'Erro ao enviar imagem' })
